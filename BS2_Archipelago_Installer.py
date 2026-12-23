@@ -2,6 +2,7 @@ import os
 import sys
 import zlib
 import shutil
+import hashlib
 import random
 import struct
 import tkinter as tk
@@ -37,10 +38,6 @@ DEFAULTS = {
     "non_ap_item_randomization": "true",
 }
 
-
-# -----------------------------------------------------------------------------
-# Ruby Marshal reader/writer for VX Ace Scripts.rvdata2
-# -----------------------------------------------------------------------------
 
 class MarshalReader:
     def __init__(self, data):
@@ -200,34 +197,29 @@ def is_our_randomizer(entry):
     return any(name.startswith(prefix) for prefix in ALL_NAME_PREFIXES)
 
 
-def patch_scripts_bytes(original_data, source, mod_name, overwrites=None):
+def patch_scripts_bytes(original_data, source, mod_name, overwrites=None, extras=None):
     entries = load_scripts_bytes(original_data)
     clean = [e for e in entries if not is_our_randomizer(e)]
     main_idx = next((i for i, e in enumerate(clean) if script_name(e) == "Main"), None)
     if main_idx is None:
         raise RuntimeError("Could not find the 'Main' script entry inside Scripts.rvdata2.")
     clean.insert(main_idx, [98941041, mod_name, zlib.compress(source, 9)])
+    for offset, (extra_name, extra_source) in enumerate(extras or [], start=1):
+        clean.insert(main_idx + offset, [98941041 + offset, extra_name, zlib.compress(extra_source, 9)])
 
-    normalized_overwrites = [
-        (t[0], t[1], t[2] if len(t) > 2 else True) for t in (overwrites or [])
-    ]
-
-    for target_name, new_source, required in normalized_overwrites:
-        clean = overwrite_named_script_entry(clean, target_name, new_source, required=required)
+    for target_name, new_source in (overwrites or []):
+        clean = overwrite_named_script_entry(clean, target_name, new_source)
 
     patched = save_scripts_bytes(clean)
 
     verify = load_scripts_bytes(patched)
     matches = [e for e in verify if is_our_randomizer(e)]
-    if len(matches) != 1 or zlib.decompress(matches[0][2]) != source:
+    expected = [source] + [extra_source for _, extra_source in (extras or [])]
+    if len(matches) != len(expected) or [zlib.decompress(m[2]) for m in matches] != expected:
         raise RuntimeError("Verification failed after creating patched Scripts.rvdata2.")
-    for target_name, new_source, required in normalized_overwrites:
+    for target_name, new_source in (overwrites or []):
         idx = next((i for i, e in enumerate(verify) if script_name(e) == target_name), None)
-        if idx is None:
-            if required:
-                raise RuntimeError(f"Verification failed for overwritten script {target_name!r}.")
-            continue  # legitimately absent and optional -- nothing to verify
-        if zlib.decompress(verify[idx][2]) != new_source:
+        if idx is None or zlib.decompress(verify[idx][2]) != new_source:
             raise RuntimeError(f"Verification failed for overwritten script {target_name!r}.")
     return patched
 
@@ -238,11 +230,9 @@ def clean_scripts_bytes(original_data):
     return save_scripts_bytes(clean)
 
 
-def overwrite_named_script_entry(entries, target_name, new_source, required=True):
+def overwrite_named_script_entry(entries, target_name, new_source):
     idx = next((i for i, e in enumerate(entries) if script_name(e) == target_name), None)
     if idx is None:
-        if not required:
-            return entries
         raise RuntimeError(
             f"Could not find an existing script entry named {target_name!r} to overwrite. "
             "The game's script list may use a different name for this script."
@@ -251,9 +241,6 @@ def overwrite_named_script_entry(entries, target_name, new_source, required=True
     entries[idx] = [original_id, original_name, zlib.compress(new_source, 9)]
     return entries
 
-
-# -----------------------------------------------------------------------------
-# -----------------------------------------------------------------------------
 
 class RGSS3AEntry:
     def __init__(self, name, offset, size, file_magic, metadata_pos):
@@ -368,10 +355,6 @@ class RGSS3AArchive:
         return self.crypt_bytes(encrypted, entry.file_magic)
 
     def replace_entry_by_append(self, entry_name, new_plain_data):
-        """
-        Append the replacement entry and redirect the existing metadata record.
-        This avoids extracting or rewriting every other file in the archive.
-        """
         entry = self.find_entry(entry_name)
         new_magic = DEFAULT_FILE_MAGIC
         encrypted = self.crypt_bytes(new_plain_data, new_magic)
@@ -384,7 +367,6 @@ class RGSS3AArchive:
             f.flush()
             os.fsync(f.fileno())
 
-            # Redirect only this entry. Filename length/name remain unchanged.
             f.seek(entry.metadata_pos)
             f.write(self._p32(new_offset ^ self.table_magic))
             f.write(self._p32(len(new_plain_data) ^ self.table_magic))
@@ -392,7 +374,6 @@ class RGSS3AArchive:
             f.flush()
             os.fsync(f.fileno())
 
-        # Re-read and verify the exact data now referenced by the archive.
         check = RGSS3AArchive(self.path)
         check_entry = check.find_entry(entry_name)
         actual = check.read_entry(check_entry)
@@ -403,17 +384,35 @@ class RGSS3AArchive:
             )
 
 
-# -----------------------------------------------------------------------------
-# Installer / restore logic
-# -----------------------------------------------------------------------------
-
 def app_resource(filename):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, filename)
 
 
+EXTRA_SCRIPTS_DIRNAME = "extra_scripts"
+EXTRA_NAME_PREFIX = NAME_PREFIX + b" Extra - "
+
+
+def find_extra_scripts():
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        exe_dir = os.path.dirname(os.path.abspath(__file__))
+    found = {}
+    for folder in (app_resource(EXTRA_SCRIPTS_DIRNAME), os.path.join(exe_dir, EXTRA_SCRIPTS_DIRNAME)):
+        if not os.path.isdir(folder):
+            continue
+        for filename in os.listdir(folder):
+            if filename.lower().endswith(".rb"):
+                found[filename] = os.path.join(folder, filename)
+    extras = []
+    for filename in sorted(found, key=str.lower):
+        with open(found[filename], "rb") as f:
+            extras.append((EXTRA_NAME_PREFIX + filename.encode("utf-8"), f.read()))
+    return extras
+
+
 def detect_format(game_dir):
-    """Auto-detect which distribution format a game folder uses."""
     if os.path.isfile(os.path.join(game_dir, ARCHIVE_NAME)):
         return FORMAT_RGSS3A
     if os.path.isfile(os.path.join(game_dir, RVDATA2_RELATIVE_PATH)):
@@ -422,8 +421,6 @@ def detect_format(game_dir):
 
 
 def validate_game_dir(game_dir, fmt=None):
-    """Returns (game_dir, fmt). If fmt is given, validates specifically
-    against that format; if omitted, auto-detects."""
     game_dir = os.path.abspath(game_dir.strip().strip('"'))
     game_exe = os.path.join(game_dir, "Game.exe")
     if not os.path.isfile(game_exe):
@@ -461,23 +458,118 @@ def validate_game_dir(game_dir, fmt=None):
     return game_dir, fmt
 
 
+BACKUP_REFRESHED = False
+CONVERTED_WAVS = []
+
+
+def overwrite_source_hashes():
+    out = {}
+    for filename, target in (
+        (SCENE_TITLE_OVERWRITE_FILENAME, SCENE_TITLE_ENTRY_NAME),
+        (STEAM_ACHIEVEMENT_STUB_FILENAME, STEAM_ACHIEVEMENT_ENTRY_NAME),
+    ):
+        path = app_resource(filename)
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                out[target] = hashlib.sha1(f.read()).hexdigest()
+    return out
+
+
+def _script_entry_hash(entry):
+    try:
+        raw = zlib.decompress(entry[2])
+    except Exception:
+        raw = bytes(entry[2])
+    return hashlib.sha1(raw).hexdigest()
+
+
+def _foreign_script_table(data):
+    skip = {SCENE_TITLE_ENTRY_NAME, STEAM_ACHIEVEMENT_ENTRY_NAME}
+    return [
+        (script_name(e), _script_entry_hash(e))
+        for e in load_scripts_bytes(data)
+        if not is_our_randomizer(e) and script_name(e) not in skip
+    ]
+
+
+def scripts_differ(current_data, backup_data):
+    return _foreign_script_table(current_data) != _foreign_script_table(backup_data)
+
+
+def clean_scripts_keep_originals(data, old_backup_data=None):
+    entries = load_scripts_bytes(data)
+    changed = any(is_our_randomizer(e) for e in entries)
+    clean = [e for e in entries if not is_our_randomizer(e)]
+    if old_backup_data is not None:
+        ours = overwrite_source_hashes()
+        originals = {script_name(e): e for e in load_scripts_bytes(old_backup_data)}
+        for i, e in enumerate(clean):
+            name = script_name(e)
+            if name in ours and name in originals and _script_entry_hash(e) == ours[name]:
+                clean[i] = list(originals[name])
+                changed = True
+    if not changed:
+        return None
+    return save_scripts_bytes(clean)
+
+
+def _archive_table(archive):
+    return (
+        archive.raw_magic,
+        sorted(
+            (e.name.replace("\\", "/").lower(), e.offset, e.size, e.file_magic)
+            for e in archive.entries
+            if e.name.replace("\\", "/").lower() != SCRIPTS_ENTRY_NAME
+        ),
+    )
+
+
+def archive_backup_is_stale(archive_path, backup):
+    try:
+        current = RGSS3AArchive(archive_path)
+        saved = RGSS3AArchive(backup)
+        if _archive_table(current) != _archive_table(saved):
+            return True
+        return scripts_differ(
+            current.read_entry(current.find_entry(SCRIPTS_ENTRY_NAME)),
+            saved.read_entry(saved.find_entry(SCRIPTS_ENTRY_NAME)),
+        )
+    except Exception:
+        return False
+
+
+def rvdata2_backup_is_stale(rvdata2_path, backup):
+    try:
+        with open(rvdata2_path, "rb") as f:
+            current = f.read()
+        with open(backup, "rb") as f:
+            saved = f.read()
+        return scripts_differ(current, saved)
+    except Exception:
+        return False
+
+
 def ensure_clean_archive_backup(archive_path):
+    global BACKUP_REFRESHED
+    BACKUP_REFRESHED = False
     backup = archive_path + ARCHIVE_BACKUP_SUFFIX
+    old_scripts = None
     if os.path.isfile(backup):
         check = RGSS3AArchive(backup)
         entry = check.find_entry(SCRIPTS_ENTRY_NAME)
-        load_scripts_bytes(check.read_entry(entry))
-        return backup
+        old_scripts = check.read_entry(entry)
+        load_scripts_bytes(old_scripts)
+        if not archive_backup_is_stale(archive_path, backup):
+            return backup
+        BACKUP_REFRESHED = True
 
     shutil.copy2(archive_path, backup)
-
 
     check = RGSS3AArchive(backup)
     entry = check.find_entry(SCRIPTS_ENTRY_NAME)
     scripts = check.read_entry(entry)
-    script_entries = load_scripts_bytes(scripts)
-    if any(is_our_randomizer(e) for e in script_entries):
-        cleaned = clean_scripts_bytes(scripts)
+    cleaned = clean_scripts_keep_originals(scripts, old_scripts)
+    if cleaned is not None:
         check.replace_entry_by_append(SCRIPTS_ENTRY_NAME, cleaned)
 
     verify = RGSS3AArchive(backup)
@@ -489,19 +581,24 @@ def ensure_clean_archive_backup(archive_path):
 
 
 def ensure_clean_rvdata2_backup(rvdata2_path):
+    global BACKUP_REFRESHED
+    BACKUP_REFRESHED = False
     backup = rvdata2_path + RVDATA2_BACKUP_SUFFIX
+    old_scripts = None
     if os.path.isfile(backup):
         with open(backup, "rb") as f:
-            load_scripts_bytes(f.read())  
-        return backup
+            old_scripts = f.read()
+        load_scripts_bytes(old_scripts)
+        if not rvdata2_backup_is_stale(rvdata2_path, backup):
+            return backup
+        BACKUP_REFRESHED = True
 
     shutil.copy2(rvdata2_path, backup)
 
     with open(backup, "rb") as f:
         data = f.read()
-    entries = load_scripts_bytes(data)
-    if any(is_our_randomizer(e) for e in entries):
-        cleaned = clean_scripts_bytes(data)
+    cleaned = clean_scripts_keep_originals(data, old_scripts)
+    if cleaned is not None:
         with open(backup, "wb") as f:
             f.write(cleaned)
 
@@ -536,6 +633,98 @@ STEAM_ACHIEVEMENT_ENTRY_NAME = "steam_acheivement"
 STEAM_ACHIEVEMENT_STUB_FILENAME = "steam_acheivement_stub.rb"
 
 
+WAV_BACKUP_SUFFIX = ".bs2randomizer_backup"
+
+
+def _convert_wav_bytes_to_16(data):
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+    pos = 12
+    chunks = []
+    fmt = None
+    while pos + 8 <= len(data):
+        cid = data[pos:pos + 4]
+        size = struct.unpack_from("<I", data, pos + 4)[0]
+        body = data[pos + 8:pos + 8 + size]
+        chunks.append((cid, body))
+        if cid == b"fmt ":
+            fmt = body
+        pos += 8 + size + (size & 1)
+    if fmt is None or len(fmt) < 16:
+        return None
+    tag, channels, rate, byte_rate, align, bits = struct.unpack_from("<HHIIHH", fmt, 0)
+    if tag == 0xFFFE and len(fmt) >= 26:
+        tag = struct.unpack_from("<H", fmt, 24)[0]
+    if tag != 1 or bits != 24 or channels < 1:
+        return None
+    out = []
+    for cid, body in chunks:
+        if cid == b"fmt ":
+            body = struct.pack("<HHIIHH", 1, channels, rate, rate * channels * 2, channels * 2, 16)
+        elif cid == b"data":
+            n = len(body) // 3
+            raw = memoryview(body)[:n * 3]
+            samples = bytearray(n * 2)
+            for i in range(n):
+                v = raw[i * 3] | (raw[i * 3 + 1] << 8) | (raw[i * 3 + 2] << 16)
+                if v & 0x800000:
+                    v -= 0x1000000
+                v = (v + 128) >> 8
+                if v > 32767:
+                    v = 32767
+                elif v < -32768:
+                    v = -32768
+                struct.pack_into("<h", samples, i * 2, v)
+            body = bytes(samples)
+        elif cid == b"fact":
+            continue
+        out.append(struct.pack("<4sI", cid, len(body)) + body + (b"\0" if len(body) & 1 else b""))
+    payload = b"WAVE" + b"".join(out)
+    return b"RIFF" + struct.pack("<I", len(payload)) + payload
+
+
+def convert_24bit_wavs(game_dir):
+    converted = []
+    audio_dir = os.path.join(game_dir, "Audio")
+    for root, _, files in os.walk(audio_dir):
+        for name in files:
+            if not name.lower().endswith(".wav"):
+                continue
+            path = os.path.join(root, name)
+            backup = path + WAV_BACKUP_SUFFIX
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+                result = _convert_wav_bytes_to_16(data)
+                if result is None:
+                    continue
+                if not os.path.isfile(backup):
+                    shutil.copy2(path, backup)
+                with open(path, "wb") as f:
+                    f.write(result)
+                converted.append(os.path.relpath(path, game_dir))
+            except OSError:
+                continue
+    return converted
+
+
+def restore_converted_wavs(game_dir):
+    restored = []
+    audio_dir = os.path.join(game_dir, "Audio")
+    for root, _, files in os.walk(audio_dir):
+        for name in files:
+            if not name.endswith(WAV_BACKUP_SUFFIX):
+                continue
+            backup = os.path.join(root, name)
+            original = backup[:-len(WAV_BACKUP_SUFFIX)]
+            if not original.lower().endswith(".wav"):
+                continue
+            shutil.copy2(backup, original)
+            os.remove(backup)
+            restored.append(os.path.relpath(original, game_dir))
+    return restored
+
+
 def install_randomizer(game_dir, fmt):
     game_dir, fmt = validate_game_dir(game_dir, fmt)
     source_path = app_resource(SOURCE_FILENAME)
@@ -549,11 +738,6 @@ def install_randomizer(game_dir, fmt):
     overwrites = []
     warnings = []
 
-    backup = ensure_clean_backup(game_dir, fmt)
-    original_scripts = read_backup_original_scripts(fmt, backup)
-    original_entries = load_scripts_bytes(original_scripts)
-    original_names = {script_name(e) for e in original_entries}
-
     scene_title_path = app_resource(SCENE_TITLE_OVERWRITE_FILENAME)
     if os.path.isfile(scene_title_path):
         with open(scene_title_path, "rb") as f:
@@ -566,22 +750,18 @@ def install_randomizer(game_dir, fmt):
 
     steam_stub_path = app_resource(STEAM_ACHIEVEMENT_STUB_FILENAME)
     if os.path.isfile(steam_stub_path):
-        if STEAM_ACHIEVEMENT_ENTRY_NAME in original_names:
-            with open(steam_stub_path, "rb") as f:
-                overwrites.append((STEAM_ACHIEVEMENT_ENTRY_NAME, f.read(), False))
-        else:
-            warnings.append(
-                f"No '{STEAM_ACHIEVEMENT_ENTRY_NAME}' script found in this game's script list -- "
-                "this is normal for non-Steam distributions (e.g. DLsite), which never had Steam "
-                "integration to patch. Nothing to do here."
-            )
+        with open(steam_stub_path, "rb") as f:
+            overwrites.append((STEAM_ACHIEVEMENT_ENTRY_NAME, f.read()))
     else:
         warnings.append(
             f"{STEAM_ACHIEVEMENT_STUB_FILENAME} was not bundled -- steam_acheivement was left "
             "as-is and may still throw the Win32API TypeError."
         )
 
-    patched_scripts = patch_scripts_bytes(original_scripts, source, MOD_NAME, overwrites)
+    backup = ensure_clean_backup(game_dir, fmt)
+    original_scripts = read_backup_original_scripts(fmt, backup)
+    extras = find_extra_scripts()
+    patched_scripts = patch_scripts_bytes(original_scripts, source, MOD_NAME, overwrites, extras)
 
     if fmt == FORMAT_RGSS3A:
         archive_path = os.path.join(game_dir, ARCHIVE_NAME)
@@ -603,20 +783,17 @@ def install_randomizer(game_dir, fmt):
 
     entries = load_scripts_bytes(actual)
     matches = [e for e in entries if is_our_randomizer(e)]
-    if len(matches) != 1 or zlib.decompress(matches[0][2]) != source:
+    expected = [source] + [extra_source for _, extra_source in extras]
+    if len(matches) != len(expected) or [zlib.decompress(m[2]) for m in matches] != expected:
         raise RuntimeError("Final verification failed after installation.")
-    for target_name, new_source, required in [
-        (t[0], t[1], t[2] if len(t) > 2 else True) for t in overwrites
-    ]:
+    for target_name, new_source in overwrites:
         idx = next((i for i, e in enumerate(entries) if script_name(e) == target_name), None)
-        if idx is None:
-            if required:
-                raise RuntimeError(f"Final verification failed for overwritten script {target_name!r}.")
-            continue  
-        if zlib.decompress(entries[idx][2]) != new_source:
+        if idx is None or zlib.decompress(entries[idx][2]) != new_source:
             raise RuntimeError(f"Final verification failed for overwritten script {target_name!r}.")
 
     extra_files = list(warnings) + copy_archipelago_companion_files(game_dir)
+    global CONVERTED_WAVS
+    CONVERTED_WAVS = convert_24bit_wavs(game_dir)
 
     return target_path, backup, extra_files
 
@@ -659,7 +836,14 @@ def restore_randomizer(game_dir, fmt):
         if any(is_our_randomizer(e) for e in entries):
             raise RuntimeError("The archive backup still contains a randomizer injection; restore was cancelled.")
 
-        shutil.copy2(backup, archive_path)
+        if archive_backup_is_stale(archive_path, backup):
+            current = RGSS3AArchive(archive_path)
+            cur_scripts = current.read_entry(current.find_entry(SCRIPTS_ENTRY_NAME))
+            cleaned = clean_scripts_keep_originals(cur_scripts, check.read_entry(entry))
+            if cleaned is not None:
+                current.replace_entry_by_append(SCRIPTS_ENTRY_NAME, cleaned)
+        else:
+            shutil.copy2(backup, archive_path)
         verify = RGSS3AArchive(archive_path)
         ventry = verify.find_entry(SCRIPTS_ENTRY_NAME)
         ventries = load_scripts_bytes(verify.read_entry(ventry))
@@ -678,7 +862,14 @@ def restore_randomizer(game_dir, fmt):
         if any(is_our_randomizer(e) for e in entries):
             raise RuntimeError("The Scripts.rvdata2 backup still contains a randomizer injection; restore was cancelled.")
 
-        shutil.copy2(backup, rvdata2_path)
+        if rvdata2_backup_is_stale(rvdata2_path, backup):
+            with open(rvdata2_path, "rb") as f:
+                cleaned = clean_scripts_keep_originals(f.read(), data)
+            if cleaned is not None:
+                with open(rvdata2_path, "wb") as f:
+                    f.write(cleaned)
+        else:
+            shutil.copy2(backup, rvdata2_path)
         with open(rvdata2_path, "rb") as f:
             verify_entries = load_scripts_bytes(f.read())
         if any(is_our_randomizer(e) for e in verify_entries):
@@ -723,10 +914,6 @@ def write_config(game_dir, values):
         f.write(text)
     return path
 
-
-# -----------------------------------------------------------------------------
-# GUI
-# -----------------------------------------------------------------------------
 
 class RandomizerGUI(tk.Tk):
     def __init__(self):
@@ -881,7 +1068,7 @@ class RandomizerGUI(tk.Tk):
     def load_settings(self, silent=False):
         try:
             game, fmt = validate_game_dir(self.game_dir.get(), self.format.get())
-            self.format.set(fmt)  # reflect whatever validate_game_dir confirmed
+            self.format.set(fmt)
             cfg = read_config(game)
             self.seed.set(cfg.get("seed", DEFAULTS["seed"]))
             self.enemy.set(cfg.get("enemy_randomization", "true").lower() == "true")
@@ -938,6 +1125,17 @@ class RandomizerGUI(tk.Tk):
                 f"Config: {cfg}\n"
                 f"Original backup: {backup}"
             )
+            if BACKUP_REFRESHED:
+                msg += (
+                    "\n\nThe game files had changed since the last install (for example a "
+                    "content patch was applied), so the saved backup was refreshed from the "
+                    "current game. Your patch was kept."
+                )
+            if CONVERTED_WAVS:
+                msg += (
+                    "\n\nConverted 24-bit audio to 16-bit (originals kept as .bs2randomizer_backup):\n  - "
+                    + "\n  - ".join(CONVERTED_WAVS)
+                )
             if still_needed:
                 msg += (
                     "\n\nThese files still need to be placed in the game folder manually "
@@ -957,9 +1155,11 @@ class RandomizerGUI(tk.Tk):
             game = os.path.abspath(self.game_dir.get().strip().strip('"'))
             fmt = self.format.get()
             target = restore_randomizer(game, fmt)
+            wavs = restore_converted_wavs(game)
             self.status.set(
                 f"Original restored successfully.\nRestored: {target}\n"
                 "RandomizerConfig.txt was left in place."
+                + (f"\nRestored {len(wavs)} original audio file(s)." if wavs else "")
             )
             messagebox.showinfo(APP_TITLE, "Original restored successfully.")
         except Exception as e:

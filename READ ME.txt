@@ -25,3 +25,4 @@ Credits: archipelago X vx ace connection script & tools -- EggSlashEther
 	 base randomization & installer base -- Alice_Of_Nhility
 	 original bs2 manual apworld -- MayruhiShiinamiya & SpearOfLies
 	 Black Souls 2 integration & archipelago installer -- CthulhusShoes
+	 Various bug fix help & some code -- denliner27(tsu)
